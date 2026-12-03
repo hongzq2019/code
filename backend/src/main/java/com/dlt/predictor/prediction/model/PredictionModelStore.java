@@ -1,7 +1,10 @@
 package com.dlt.predictor.prediction.model;
 
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,6 +30,20 @@ public class PredictionModelStore {
                 .map(PredictionModelEntity::toSnapshot)
                 .toList();
         return isCompleteConsistentBatch(snapshots) ? Optional.of(snapshots) : Optional.empty();
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<List<ModelSnapshot>> latestCompleteBatch() {
+        Map<String, List<ModelSnapshot>> batches = new LinkedHashMap<>();
+        // Keep the repository's trainedAt/id recency order without filling gaps from another batch.
+        repository.findAllByOrderByTrainedAtDescIdDesc().stream()
+                .map(PredictionModelEntity::toSnapshot)
+                .forEach(snapshot -> batches.computeIfAbsent(snapshot.batchVersion(), ignored -> new ArrayList<>())
+                        .add(snapshot));
+        return batches.values().stream()
+                .filter(PredictionModelStore::isCompleteConsistentBatch)
+                .findFirst()
+                .map(List::copyOf);
     }
 
     @Transactional
@@ -65,6 +82,7 @@ public class PredictionModelStore {
         ModelSnapshot first = snapshots.getFirst();
         return types.size() == PredictionModelType.values().length
                 && snapshots.stream().allMatch(snapshot -> snapshot.batchVersion().equals(first.batchVersion()))
+                && snapshots.stream().allMatch(snapshot -> snapshot.drawCount() == first.drawCount())
                 && snapshots.stream().allMatch(snapshot -> snapshot.trainedThroughDrawId() == first.trainedThroughDrawId())
                 && snapshots.stream().allMatch(snapshot -> snapshot.trainedThroughIssueNo().equals(first.trainedThroughIssueNo()))
                 && snapshots.stream().allMatch(snapshot -> snapshot.trainedThroughDate().equals(first.trainedThroughDate()));

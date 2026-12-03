@@ -45,6 +45,16 @@ export interface TrainingRunResult {
   optimization?: OptimizationSummary | null
 }
 
+/** 当前训练任务状态；运行时的 lastResult 可能仍属于上一批次。 */
+export interface TrainingTaskStatus {
+  running: boolean
+  queued: boolean
+  startedAt: string | null
+  finishedAt: string | null
+  elapsedSeconds: number
+  lastResult: TrainingRunResult | null
+}
+
 export interface OptimizationSummary {
   evaluatedWindows: number[]
   selectedWindow: number

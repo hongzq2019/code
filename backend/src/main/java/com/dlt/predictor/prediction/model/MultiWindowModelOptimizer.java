@@ -90,27 +90,8 @@ public class MultiWindowModelOptimizer {
     }
 
     private static boolean better(Candidate candidate, Candidate incumbent) {
-        double improvement = normalizedHits(candidate) - normalizedHits(incumbent);
-        if (Math.abs(improvement) > 1.0e-12) {
-            return improvement > 0;
-        }
-        double lossDifference = losses(candidate) - losses(incumbent);
-        if (Math.abs(lossDifference) > 1.0e-12) {
-            return lossDifference < 0;
-        }
-        if (incumbent.window() == 0 || candidate.window() == 0) {
-            return candidate.window() == 0;
-        }
-        return candidate.window() > incumbent.window();
-    }
-
-    private static double normalizedHits(Candidate candidate) {
-        return candidate.metrics().values().stream()
-                .mapToDouble(value -> value.frontMeanHits() / (25.0 / 35) + value.backMeanHits() / (4.0 / 12)).sum();
-    }
-
-    private static double losses(Candidate candidate) {
-        return candidate.metrics().values().stream().mapToDouble(value -> value.frontLogLoss() + value.backLogLoss()).sum();
+        return DevelopmentCandidateRanking.compare(candidate.metrics(), candidate.window(),
+                incumbent.metrics(), incumbent.window()) > 0;
     }
 
     private Evaluation evaluate(List<Draw> draws, int from, Candidate candidate) {

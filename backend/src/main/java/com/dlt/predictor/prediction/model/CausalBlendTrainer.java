@@ -45,6 +45,13 @@ final class CausalBlendTrainer {
         if (!Double.isFinite(weight) || weight < 0 || weight > 1) {
             throw new IllegalArgumentException("融合权重必须位于 [0, 1]");
         }
+        // At a pure endpoint the model's ordered combination is part of its prediction.
+        if (weight == 1) {
+            return left;
+        }
+        if (weight == 0) {
+            return right;
+        }
         Map<Integer, Double> values = new TreeMap<>();
         left.values().forEach((number, value) -> values.put(number, weight * value));
         right.values().forEach((number, value) -> values.merge(number, (1 - weight) * value, Double::sum));
@@ -100,10 +107,10 @@ final class CausalBlendTrainer {
         }
 
         void observe(CandidateScores left, CandidateScores right, List<Integer> actual) {
-            List<Integer> leftTop = PredictionMetricsCalculator.topNumbers(left.values(), zone.selectionCount());
+            List<Integer> leftTop = PredictionMetricsCalculator.topNumbers(left, zone.selectionCount());
             for (int step = 0; step <= STEPS; step++) {
                 CandidateScores scores = combine(left, right, step / (double) STEPS);
-                List<Integer> top = PredictionMetricsCalculator.topNumbers(scores.values(), zone.selectionCount());
+                List<Integer> top = PredictionMetricsCalculator.topNumbers(scores, zone.selectionCount());
                 losses[step] += PredictionMetricsCalculator.logLoss(scores.values(), actual, zone.candidateCount());
                 hits[step] += (int) top.stream().filter(actual::contains).count();
                 overlaps[step] += (int) top.stream().filter(leftTop::contains).count();

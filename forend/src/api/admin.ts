@@ -8,6 +8,7 @@ import type {
   PendingUserQuery,
   SyncResult,
   TrainingRunResult,
+  TrainingTaskStatus,
 } from '../types/admin'
 
 /** 官方开奖多页抓取与向量同步允许的最长等待时间。 */
@@ -44,6 +45,12 @@ export async function retrainModels(): Promise<TrainingRunResult> {
     null,
     { timeout: 10 * 60 * 1000 },
   )
+  return unwrap(response)
+}
+
+/** 只读查询正在运行、排队及最近完成的训练任务。 */
+export async function getTrainingStatus(): Promise<TrainingTaskStatus> {
+  const response = await client.get<ApiEnvelope<TrainingTaskStatus>>('/api/v1/admin/dlt/model/training')
   return unwrap(response)
 }
 

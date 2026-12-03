@@ -20,6 +20,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -28,6 +33,152 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.core.task.TaskExecutor;
 
 class ModelTrainingCoordinatorTest {
+
+    @Test
+    void repeatedManualRequestsWhileRunningDoNotQueueAnotherTraining() throws Exception {
+        DrawStore drawStore = mock(DrawStore.class);
+        PredictionModelStore modelStore = mock(PredictionModelStore.class);
+        MultiWindowModelOptimizer optimizer = mock(MultiWindowModelOptimizer.class);
+        List<Draw> draws = draws(100);
+        when(drawStore.allChronological()).thenReturn(draws);
+        when(modelStore.activeBatch()).thenReturn(Optional.empty());
+        when(modelStore.activateBatch(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ModelOptimizationResult accepted = optimization(draws, true);
+        when(optimizer.optimize(draws)).thenAnswer(invocation -> {
+            entered.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return accepted;
+        });
+        List<Runnable> queued = new CopyOnWriteArrayList<>();
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(
+                drawStore, modelStore, new ObjectMapper(), queued::add, optimizer);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var result = worker.submit(coordinator::retrainNow);
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.TRAINING_IN_PROGRESS);
+                }
+            } finally {
+                release.countDown();
+            }
+            assertThat(result.get(5, TimeUnit.SECONDS).status()).isEqualTo(TrainingRunStatus.SUCCESS);
+        }
+
+        assertThat(queued).isEmpty();
+        verify(optimizer, times(1)).optimize(draws);
+    }
+
+    @Test
+    void invalidationsBeforeWorkerStartsAreCoalescedIntoOneTraining() {
+        DrawStore drawStore = mock(DrawStore.class);
+        PredictionModelStore modelStore = mock(PredictionModelStore.class);
+        MultiWindowModelOptimizer optimizer = mock(MultiWindowModelOptimizer.class);
+        List<Draw> draws = draws(100);
+        when(drawStore.allChronological()).thenReturn(draws);
+        when(modelStore.activeBatch()).thenReturn(Optional.empty());
+        when(modelStore.activateBatch(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(optimizer.optimize(draws)).thenReturn(optimization(draws, true));
+        List<Runnable> queued = new java.util.ArrayList<>();
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(
+                drawStore, modelStore, new ObjectMapper(), queued::add, optimizer);
+
+        assertThat(coordinator.requestRetrain()).isEqualTo(TrainingRunStatus.STARTED);
+        assertThat(coordinator.requestRetrain()).isEqualTo(TrainingRunStatus.TRAINING_IN_PROGRESS);
+        assertThat(queued).hasSize(1);
+        assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.TRAINING_IN_PROGRESS);
+        queued.removeFirst().run();
+
+        assertThat(queued).isEmpty();
+        verify(optimizer, times(1)).optimize(draws);
+    }
+
+    @Test
+    void statusTracksQueuedRunningAndCompletedTasksWithoutStartingMoreWork() throws Exception {
+        DrawStore drawStore = mock(DrawStore.class);
+        PredictionModelStore modelStore = mock(PredictionModelStore.class);
+        MultiWindowModelOptimizer optimizer = mock(MultiWindowModelOptimizer.class);
+        List<Draw> draws = draws(100);
+        when(drawStore.allChronological()).thenReturn(draws);
+        when(modelStore.activeBatch()).thenReturn(Optional.empty());
+        when(modelStore.activateBatch(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ModelOptimizationResult accepted = optimization(draws, true);
+        when(optimizer.optimize(draws)).thenAnswer(invocation -> {
+            entered.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return accepted;
+        });
+        List<Runnable> queued = new CopyOnWriteArrayList<>();
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(
+                drawStore, modelStore, new ObjectMapper(), queued::add, optimizer);
+
+        assertThat(coordinator.trainingStatus().running()).isFalse();
+        assertThat(coordinator.trainingStatus().queued()).isFalse();
+        assertThat(coordinator.trainingStatus().lastResult()).isNull();
+        coordinator.requestRetrain();
+        assertThat(coordinator.trainingStatus().queued()).isTrue();
+        assertThat(coordinator.trainingStatus().running()).isFalse();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var execution = worker.submit(queued.removeFirst());
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var status = coordinator.trainingStatus();
+                assertThat(status.running()).isTrue();
+                assertThat(status.queued()).isFalse();
+                assertThat(status.startedAt()).isNotNull();
+                assertThat(status.finishedAt()).isNull();
+                assertThat(status.elapsedSeconds()).isNotNegative();
+                assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.TRAINING_IN_PROGRESS);
+            } finally {
+                release.countDown();
+            }
+            execution.get(5, TimeUnit.SECONDS);
+        }
+        var status = coordinator.trainingStatus();
+        assertThat(status.running()).isFalse();
+        assertThat(status.queued()).isFalse();
+        assertThat(status.finishedAt()).isAfterOrEqualTo(status.startedAt());
+        assertThat(status.lastResult().status()).isEqualTo(TrainingRunStatus.SUCCESS);
+        assertThat(queued).isEmpty();
+        verify(optimizer, times(1)).optimize(draws);
+    }
+
+    @Test
+    void failureClearsRunningStatusAndAllowsAnotherManualAttempt() {
+        DrawStore drawStore = mock(DrawStore.class);
+        when(drawStore.allChronological()).thenThrow(new IllegalStateException("database unavailable"));
+        List<Runnable> queued = new java.util.ArrayList<>();
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(drawStore,
+                mock(PredictionModelStore.class), new ObjectMapper(), queued::add, mock(MultiWindowModelOptimizer.class));
+
+        assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.FAILED);
+        assertThat(coordinator.trainingStatus().running()).isFalse();
+        assertThat(coordinator.trainingStatus().queued()).isFalse();
+        assertThat(coordinator.trainingStatus().lastResult().status()).isEqualTo(TrainingRunStatus.FAILED);
+        assertThat(coordinator.trainingStatus().finishedAt()).isNotNull();
+        assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.FAILED);
+        assertThat(queued).isEmpty();
+        verify(drawStore, times(2)).allChronological();
+    }
+
+    @Test
+    void executorRejectionDoesNotLeaveAPhantomQueuedTask() {
+        TaskExecutor executor = task -> { throw new RejectedExecutionException("executor stopped"); };
+        DrawStore drawStore = mock(DrawStore.class);
+        when(drawStore.allChronological()).thenReturn(List.of());
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(drawStore,
+                mock(PredictionModelStore.class), new ObjectMapper(), executor, mock(MultiWindowModelOptimizer.class));
+
+        assertThat(coordinator.requestRetrain()).isEqualTo(TrainingRunStatus.FAILED);
+        assertThat(coordinator.trainingStatus().running()).isFalse();
+        assertThat(coordinator.trainingStatus().queued()).isFalse();
+        assertThat(coordinator.trainingStatus().lastResult().status()).isEqualTo(TrainingRunStatus.FAILED);
+        assertThat(coordinator.retrainNow().status()).isEqualTo(TrainingRunStatus.INSUFFICIENT_DATA);
+    }
 
     @Test
     void requestsRetrainingWhenHistoricalNormalModelHasNotReplacedTheOldDecayAlgorithm() {
@@ -82,9 +233,9 @@ class ModelTrainingCoordinatorTest {
         Draw latest = draws.getLast();
         when(drawStore.allChronological()).thenReturn(draws);
         when(modelStore.activeBatch()).thenReturn(Optional.of(List.of(
-                snapshot(PredictionModelType.LOGISTIC_REGRESSION, "logistic-1", "logistic-multi-window-v3", latest),
+                snapshot(PredictionModelType.LOGISTIC_REGRESSION, "logistic-1", "logistic-multi-window-v4", latest),
                 snapshot(PredictionModelType.VECTOR_TRANSITION, "vector-1", "vector-transition-hit-window-v4", latest),
-                snapshot(PredictionModelType.DYNAMIC_ENSEMBLE, "ensemble-1", "dynamic-ensemble-window-v4", latest),
+                snapshot(PredictionModelType.DYNAMIC_ENSEMBLE, "ensemble-1", "dynamic-ensemble-window-v5", latest),
                 snapshot(PredictionModelType.DECAYED_FREQUENCY, "decayed-1", "historical-position-gaussian-v2", latest),
                 snapshot(PredictionModelType.FREQUENCY_SIMILARITY,
                         "frequency-1", "frequency-similarity-v0", latest))));
@@ -96,6 +247,35 @@ class ModelTrainingCoordinatorTest {
 
         assertThat(coordinator.requestIfStale()).isEqualTo(TrainingRunStatus.STARTED);
         verify(taskExecutor).execute(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LOGISTIC_REGRESSION", "DYNAMIC_ENSEMBLE", "FREQUENCY_SIMILARITY"})
+    void previousTrainingProvenanceRequiresRetrainingDespiteCurrentWaterlineAndReadableArtifacts(String oldType) {
+        DrawStore drawStore = mock(DrawStore.class);
+        PredictionModelStore modelStore = mock(PredictionModelStore.class);
+        TaskExecutor executor = mock(TaskExecutor.class);
+        List<Draw> draws = draws(100);
+        List<ModelSnapshot> batch = new java.util.ArrayList<>(activeBatch(draws.getLast(), "vector-transition-hit-window-v4"));
+        PredictionModelType type = PredictionModelType.valueOf(oldType);
+        String oldAlgorithm = switch (type) {
+            case LOGISTIC_REGRESSION -> "logistic-multi-window-v3";
+            case DYNAMIC_ENSEMBLE -> "dynamic-ensemble-window-v4";
+            case FREQUENCY_SIMILARITY -> "frequency-similarity-window-v3";
+            default -> throw new IllegalArgumentException("Unexpected provenance fixture " + type);
+        };
+        for (int index = 0; index < batch.size(); index++) {
+            if (batch.get(index).type() == type) {
+                batch.set(index, snapshot(type, "old-" + type, oldAlgorithm, draws.getLast()));
+            }
+        }
+        when(drawStore.allChronological()).thenReturn(draws);
+        when(modelStore.activeBatch()).thenReturn(Optional.of(batch));
+        ModelTrainingCoordinator coordinator = new ModelTrainingCoordinator(drawStore, modelStore,
+                new ObjectMapper(), executor, mock(MultiWindowModelOptimizer.class));
+
+        assertThat(coordinator.requestIfStale()).isEqualTo(TrainingRunStatus.STARTED);
+        verify(executor).execute(any());
     }
 
     @ParameterizedTest
@@ -151,6 +331,9 @@ class ModelTrainingCoordinatorTest {
         verify(modelStore).activateBatch(captured.capture());
         List<ModelSnapshot> batch = captured.getValue();
         assertThat(batch).extracting(ModelSnapshot::batchVersion).containsOnly(result.batchVersion());
+        assertThat(batch).extracting(ModelSnapshot::algorithmVersion).containsExactly(
+                "logistic-multi-window-v4", "vector-transition-hit-window-v4", "dynamic-ensemble-window-v5",
+                "historical-position-gaussian-v2", "frequency-similarity-window-v4");
         EnsembleArtifact ensemble = new ObjectMapper().readValue(batch.get(2).configJson(), EnsembleArtifact.class);
         assertThat(ensemble.logisticModelVersion()).isEqualTo(batch.get(0).modelVersion());
         assertThat(ensemble.vectorModelVersion()).isEqualTo(batch.get(1).modelVersion());
@@ -208,12 +391,12 @@ class ModelTrainingCoordinatorTest {
 
     private static List<ModelSnapshot> activeBatch(Draw waterline, String vectorAlgorithm) {
         return List.of(
-                snapshot(PredictionModelType.LOGISTIC_REGRESSION, "logistic-1", "logistic-multi-window-v3", waterline),
+                snapshot(PredictionModelType.LOGISTIC_REGRESSION, "logistic-1", "logistic-multi-window-v4", waterline),
                 snapshot(PredictionModelType.VECTOR_TRANSITION, "vector-1", vectorAlgorithm, waterline),
-                snapshot(PredictionModelType.DYNAMIC_ENSEMBLE, "ensemble-1", "dynamic-ensemble-window-v4", waterline),
+                snapshot(PredictionModelType.DYNAMIC_ENSEMBLE, "ensemble-1", "dynamic-ensemble-window-v5", waterline),
                 snapshot(PredictionModelType.DECAYED_FREQUENCY, "decayed-1", "historical-position-gaussian-v2", waterline),
                 snapshot(PredictionModelType.FREQUENCY_SIMILARITY,
-                        "frequency-1", "frequency-similarity-window-v3", waterline));
+                        "frequency-1", "frequency-similarity-window-v4", waterline));
     }
 
     private static ModelSnapshot snapshot(

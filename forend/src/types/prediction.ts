@@ -54,3 +54,11 @@ export interface PredictionResult {
   disclaimer: string
   predictions: ModelPrediction[]
 }
+
+/** 未经过独立验收的临时研究输出；历史指标仅属于来源批次。 */
+export interface ResearchPredictionResult {
+  mode: 'RESEARCH_REFERENCE'
+  sourceBatchVersion: string
+  warning: string
+  prediction: PredictionResult
+}

@@ -13,6 +13,7 @@ import com.dlt.predictor.prediction.VectorSyncResult;
 import com.dlt.predictor.prediction.model.ModelTrainingCoordinator;
 import com.dlt.predictor.prediction.model.TrainingRunResult;
 import com.dlt.predictor.prediction.model.TrainingRunStatus;
+import com.dlt.predictor.prediction.model.TrainingTaskStatus;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -144,6 +145,12 @@ public class AdminController {
     @PostMapping("/dlt/vectors/retry")
     ApiResponse<VectorSyncResult> retryVectors() {
         return ApiResponse.ok(drawVectorSyncService.syncPendingAndFailed());
+    }
+
+    /** 只读查询实际任务状态，页面轮询不会追加训练。 */
+    @GetMapping("/dlt/model/training")
+    ApiResponse<TrainingTaskStatus> trainingStatus() {
+        return ApiResponse.ok(modelTrainingCoordinator.trainingStatus());
     }
 
     /**

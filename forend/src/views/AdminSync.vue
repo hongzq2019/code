@@ -1,17 +1,82 @@
 <script setup lang="ts">
 /** 管理员数据同步页：独立控制官方采集和五模型手动重训。 */
-import { ref } from 'vue'
-import { retrainModels, runDltSync } from '../api/admin'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { getTrainingStatus, retrainModels, runDltSync } from '../api/admin'
 import { toUserMessage } from '../api/client'
-import type { SyncResult, TrainingRunResult } from '../types/admin'
+import type { SyncResult, TrainingRunResult, TrainingTaskStatus } from '../types/admin'
 
 const pageCount = ref(30)
 const syncResult = ref<SyncResult>()
 const syncing = ref(false)
 const syncError = ref('')
 const trainingResult = ref<TrainingRunResult>()
-const training = ref(false)
 const trainingError = ref('')
+const trainingTask = ref<TrainingTaskStatus>()
+const trainingStarting = ref(false)
+const trainingChecking = ref(false)
+const trainingStatusUnknown = ref(true)
+const training = computed(() => trainingStarting.value || !!trainingTask.value?.running || !!trainingTask.value?.queued)
+const trainingDisabled = computed(() => training.value || trainingChecking.value || trainingStatusUnknown.value)
+const trainingStatusMessage = computed(() => {
+  if (trainingTask.value?.running) {
+    return `模型训练进行中，已运行 ${trainingTask.value.elapsedSeconds} 秒${trainingTask.value.queued ? '，另有训练等待执行' : ''}`
+  }
+  return trainingTask.value?.queued ? '模型训练已排队，等待执行' : '正在提交训练请求'
+})
+
+let trainingPoll: ReturnType<typeof setTimeout> | undefined
+let trainingRead = 0
+let trainingEpoch = 0
+let unmounted = false
+
+function cancelTrainingPoll(): void {
+  if (trainingPoll !== undefined) clearTimeout(trainingPoll)
+  trainingPoll = undefined
+}
+
+/** 结果只以最新的只读状态为准，忙碌响应和旧请求都不能宣布完成。 */
+async function refreshTrainingStatus(postError = ''): Promise<void> {
+  if (unmounted) return
+  cancelTrainingPoll()
+  const epoch = trainingEpoch
+  const read = ++trainingRead
+  const current = () => !unmounted && epoch === trainingEpoch && read === trainingRead
+  trainingChecking.value = true
+  try {
+    const task = await getTrainingStatus()
+    if (!current()) return
+    trainingTask.value = task
+    trainingStatusUnknown.value = false
+    if (task.running || task.queued) {
+      trainingStarting.value = false
+      trainingResult.value = undefined
+      trainingError.value = ''
+    } else if (!trainingStarting.value) {
+      trainingResult.value = task.lastResult ?? undefined
+      trainingError.value = postError
+    }
+  } catch (error) {
+    if (!current()) return
+    trainingStatusUnknown.value = true
+    trainingResult.value = undefined
+    trainingError.value = `无法确认训练状态，将继续查询：${toUserMessage(error)}`
+  } finally {
+    if (current()) {
+      trainingChecking.value = false
+      if (training.value || trainingStatusUnknown.value) {
+        trainingPoll = setTimeout(() => { void refreshTrainingStatus() }, 2000)
+      }
+    }
+  }
+}
+
+onMounted(() => { void refreshTrainingStatus() })
+onUnmounted(() => {
+  unmounted = true
+  trainingEpoch += 1
+  trainingRead += 1
+  cancelTrainingPoll()
+})
 
 const modelNames = {
   LOGISTIC_REGRESSION: '逻辑回归',
@@ -42,20 +107,31 @@ async function sync(): Promise<void> {
     syncError.value = toUserMessage(error)
   } finally {
     syncing.value = false
+    // 开奖同步可能已触发异步训练，即使同步响应随后失败也要确认任务状态。
+    void refreshTrainingStatus()
   }
 }
 
-/** 同步等待响应，展示实际训练批次状态，不与数据采集结果混用。 */
+/** 只提交一次训练；长请求返回或断开后，继续通过只读接口确认实际任务。 */
 async function retrain(): Promise<void> {
-  training.value = true
+  if (unmounted || trainingDisabled.value) return
+  const epoch = ++trainingEpoch
+  trainingRead += 1
+  cancelTrainingPoll()
+  trainingStarting.value = true
   trainingError.value = ''
   trainingResult.value = undefined
   try {
-    trainingResult.value = await retrainModels()
+    const request = retrainModels()
+    void refreshTrainingStatus()
+    await request
+    if (unmounted || epoch !== trainingEpoch) return
+    trainingStarting.value = false
+    await refreshTrainingStatus()
   } catch (error) {
-    trainingError.value = toUserMessage(error)
-  } finally {
-    training.value = false
+    if (unmounted || epoch !== trainingEpoch) return
+    trainingStarting.value = false
+    await refreshTrainingStatus(toUserMessage(error))
   }
 }
 </script>
@@ -83,7 +159,8 @@ async function retrain(): Promise<void> {
       <template #header>预测模型训练</template>
       <p>自动比较 29、60、120 期及全历史窗口，再用未参与选参的尾部期数验收。历史正态分布始终使用全部已知历史。</p>
       <p>五模型前后区平均命中均超过随机基线，且不低于全历史控制模型并有改善，才整批启用；历史结果不保证未来表现。</p>
-      <el-button type="success" :loading="training" @click="retrain">自动优化并独立验收</el-button>
+      <el-button type="success" :loading="training" :disabled="trainingDisabled" @click="retrain">自动优化并独立验收</el-button>
+      <el-alert v-if="training" type="info" :closable="false" :title="trainingStatusMessage" />
       <el-alert
         v-if="trainingResult"
         :type="trainingResult.status === 'SUCCESS' ? 'success' : 'warning'"

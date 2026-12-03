@@ -4,12 +4,11 @@ import com.dlt.predictor.lottery.Draw;
 import com.dlt.predictor.lottery.DrawStore;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,19 +26,24 @@ public class ModelTrainingCoordinator {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ModelTrainingCoordinator.class);
     private static final int MINIMUM_DRAW_COUNT = 100;
-    private static final String LOGISTIC_ALGORITHM = "logistic-multi-window-v3";
+    private static final String LOGISTIC_ALGORITHM = "logistic-multi-window-v4";
     private static final String VECTOR_ALGORITHM = "vector-transition-hit-window-v4";
-    private static final String ENSEMBLE_ALGORITHM = "dynamic-ensemble-window-v4";
+    private static final String ENSEMBLE_ALGORITHM = "dynamic-ensemble-window-v5";
     private static final String DECAYED_FREQUENCY_ALGORITHM = "historical-position-gaussian-v2";
-    private static final String FREQUENCY_SIMILARITY_ALGORITHM = "frequency-similarity-window-v3";
+    private static final String FREQUENCY_SIMILARITY_ALGORITHM = "frequency-similarity-window-v4";
 
     private final DrawStore drawStore;
     private final PredictionModelStore modelStore;
     private final ObjectMapper objectMapper;
     private final TaskExecutor taskExecutor;
     private final MultiWindowModelOptimizer optimizer;
-    private final ReentrantLock trainingLock = new ReentrantLock(true);
-    private final AtomicBoolean retrainPending = new AtomicBoolean();
+    private final Object taskMonitor = new Object();
+    private boolean running;
+    private boolean queued;
+    private boolean retrainPending;
+    private Instant startedAt;
+    private Instant finishedAt;
+    private TrainingRunResult lastResult;
 
     @Autowired
     public ModelTrainingCoordinator(
@@ -74,21 +78,46 @@ public class ModelTrainingCoordinator {
     }
 
     public TrainingRunStatus requestRetrain() {
-        // 先登记再检查锁；与结束时的检查交错也不会丢失请求。
-        retrainPending.set(true);
-        return enqueuePending();
+        synchronized (taskMonitor) {
+            // 数据变更才登记补训；多个变更合并为一轮，不与手动重复点击混用。
+            retrainPending = true;
+            if (running || queued) {
+                return TrainingRunStatus.TRAINING_IN_PROGRESS;
+            }
+            return enqueuePending();
+        }
     }
 
+    /** 调用者持有 taskMonitor，先预留排队状态，避免工作线程启动前重复入队。 */
     private TrainingRunStatus enqueuePending() {
-        if (trainingLock.isLocked()) {
-            return TrainingRunStatus.TRAINING_IN_PROGRESS;
-        }
+        queued = true;
         try {
-            taskExecutor.execute(this::retrainNow);
+            taskExecutor.execute(this::runQueuedTraining);
             return TrainingRunStatus.STARTED;
         } catch (RejectedExecutionException exception) {
-            LOGGER.info("Model training request was coalesced because the queue is full");
-            return TrainingRunStatus.TRAINING_IN_PROGRESS;
+            queued = false;
+            startedAt = null;
+            finishedAt = Instant.now();
+            lastResult = TrainingRunResult.status(TrainingRunStatus.FAILED, "模型训练任务未能排队，请稍后重试");
+            LOGGER.warn("Model training executor rejected the pending request", exception);
+            return TrainingRunStatus.FAILED;
+        }
+    }
+
+    private void runQueuedTraining() {
+        synchronized (taskMonitor) {
+            queued = false;
+            beginTraining();
+        }
+        trainAndComplete();
+    }
+
+    /** 只读快照，不触发训练，也不将未入队的重试意图误报为运行中的任务。 */
+    public TrainingTaskStatus trainingStatus() {
+        synchronized (taskMonitor) {
+            long elapsed = startedAt == null ? 0
+                    : Math.max(0, Duration.between(startedAt, finishedAt == null ? Instant.now() : finishedAt).getSeconds());
+            return new TrainingTaskStatus(running, queued, startedAt, finishedAt, elapsed, lastResult);
         }
     }
 
@@ -133,20 +162,40 @@ public class ModelTrainingCoordinator {
     }
 
     public TrainingRunResult retrainNow() {
-        retrainPending.set(true);
-        if (!trainingLock.tryLock()) {
-            return TrainingRunResult.status(TrainingRunStatus.TRAINING_IN_PROGRESS, "已有模型训练任务正在执行");
+        synchronized (taskMonitor) {
+            if (running || queued) {
+                return TrainingRunResult.status(TrainingRunStatus.TRAINING_IN_PROGRESS, "已有模型训练任务正在执行或排队");
+            }
+            beginTraining();
         }
-        retrainPending.set(false);
+        return trainAndComplete();
+    }
+
+    private void beginTraining() {
+        running = true;
+        retrainPending = false;
+        startedAt = Instant.now();
+        finishedAt = null;
+    }
+
+    private TrainingRunResult trainAndComplete() {
+        TrainingRunResult result = null;
         try {
-            return trainLocked();
+            result = trainLocked();
+            return result;
         } catch (RuntimeException exception) {
             LOGGER.error("DLT model training failed; active batch remains unchanged", exception);
-            return TrainingRunResult.status(TrainingRunStatus.FAILED, "模型训练失败: " + exception.getMessage());
+            result = TrainingRunResult.status(TrainingRunStatus.FAILED, "模型训练失败: " + exception.getMessage());
+            return result;
         } finally {
-            trainingLock.unlock();
-            if (retrainPending.get()) {
-                enqueuePending();
+            synchronized (taskMonitor) {
+                lastResult = result == null
+                        ? TrainingRunResult.status(TrainingRunStatus.FAILED, "模型训练异常终止，请检查服务日志") : result;
+                finishedAt = Instant.now();
+                running = false;
+                if (retrainPending) {
+                    enqueuePending();
+                }
             }
         }
     }
@@ -161,7 +210,9 @@ public class ModelTrainingCoordinator {
         String fingerprint = TrainingHistoryFingerprint.calculate(draws);
         ModelOptimizationResult optimization = optimizer.optimize(draws);
         if (!fingerprint.equals(TrainingHistoryFingerprint.calculate(drawStore.allChronological()))) {
-            retrainPending.set(true);
+            synchronized (taskMonitor) {
+                retrainPending = true;
+            }
             return new TrainingRunResult(TrainingRunStatus.HISTORY_CHANGED, null,
                     "训练期间历史开奖发生变化，本轮未保存或启用模型，已排队重新训练",
                     List.of(), optimization.summary());

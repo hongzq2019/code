@@ -9,6 +9,8 @@ interface PredictionModelRepository extends JpaRepository<PredictionModelEntity,
 
     List<PredictionModelEntity> findByStatusOrderByModelTypeAsc(PredictionModelStatus status);
 
+    List<PredictionModelEntity> findAllByOrderByTrainedAtDescIdDesc();
+
     @Modifying
     @Query(value = "UPDATE prediction_model SET status = 'INACTIVE' WHERE status = 'ACTIVE'", nativeQuery = true)
     int deactivateAllActive();

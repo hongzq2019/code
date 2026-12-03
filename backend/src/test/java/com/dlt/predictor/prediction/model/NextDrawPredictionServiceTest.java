@@ -36,6 +36,18 @@ class NextDrawPredictionServiceTest {
     private static final VectorTransitionParameters BACK_PARAMETERS = new VectorTransitionParameters(60, 0.75, 20);
 
     @Test
+    void missingActiveBatchExplainsAcceptanceInsteadOfImplyingTrainingAlwaysEnablesPrediction() {
+        PredictionModelStore modelStore = mock(PredictionModelStore.class);
+        when(modelStore.activeBatch()).thenReturn(Optional.empty());
+        NextDrawPredictionService service = new NextDrawPredictionService(mock(DrawStore.class),
+                modelStore, mock(VectorTransitionPredictor.class), OBJECT_MAPPER);
+
+        assertThatThrownBy(service::predict)
+                .isInstanceOf(ModelUnavailableException.class)
+                .hasMessageContaining("独立验收", "INACTIVE", "管理页");
+    }
+
+    @Test
     void legacyPersistedCalibrationFlagsDoNotOverrideTheMeanHitCriterion() throws Exception {
         Fixture fixture = fixture(decayedArtifact(frontProbabilities(), backProbabilities()));
 

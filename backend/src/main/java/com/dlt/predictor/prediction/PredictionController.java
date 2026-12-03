@@ -3,6 +3,7 @@ package com.dlt.predictor.prediction;
 import com.dlt.predictor.api.ApiResponse;
 import com.dlt.predictor.prediction.dto.PredictionRequest;
 import com.dlt.predictor.prediction.dto.PredictionResponse;
+import com.dlt.predictor.prediction.dto.ResearchPredictionResponse;
 import com.dlt.predictor.prediction.model.NextDrawPredictionService;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -27,5 +28,10 @@ public class PredictionController {
     @PostMapping
     public ApiResponse<PredictionResponse> create(@RequestBody(required = false) PredictionRequest ignored) {
         return ApiResponse.ok(predictionService.predict());
+    }
+
+    @PostMapping("/reference")
+    public ApiResponse<ResearchPredictionResponse> reference() {
+        return ApiResponse.ok(predictionService.reference());
     }
 }
